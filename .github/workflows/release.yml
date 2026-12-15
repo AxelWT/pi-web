@@ -25,8 +25,9 @@ jobs:
           cache: "npm"
 
       # Trusted publishing needs npm CLI >= 11.5.1; Node 22.19 ships npm 10.x.
+      # Pin npm 11 (npm 12 requires Node >= 22.22.2, newer than the build Node).
       - name: Update npm
-        run: npm install -g npm@latest
+        run: npm install -g npm@11
 
       - name: Install dependencies
         run: npm ci
