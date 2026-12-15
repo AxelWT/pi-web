@@ -242,7 +242,14 @@ export function TerminalView({ terminalId, cwd }: Props) {
       ? io({
           path: `/api/terminal/socket.io`,
           transports: ["websocket"],
-          reconnection: false,
+          // Reconnect after a network blip, frozen tab or phone lock screen.
+          // pty-server keeps the shell alive for a grace window and reattaches
+          // the same PTY, so ssh/editor sessions survive the outage. The server
+          // still ends the socket on purpose after `logout` ("io server
+          // disconnect"), which socket.io never auto-reconnects.
+          reconnection: true,
+          reconnectionDelay: 500,
+          reconnectionDelayMax: 5000,
           // server.mjs's io.use() middleware looks up the wetty registry by
           // id, then constant-time-compares the token. Both fields are
           // required — missing id → "missing id or token" rejection.
@@ -251,7 +258,9 @@ export function TerminalView({ terminalId, cwd }: Props) {
       : io(`http://127.0.0.1:${readyPort}`, {
           path: "/socket.io",
           transports: ["websocket"],
-          reconnection: false,
+          reconnection: true,
+          reconnectionDelay: 500,
+          reconnectionDelayMax: 5000,
           // pty-server.js only validates `token`, not `id`.
           auth: { token: readyToken },
         });
@@ -273,27 +282,53 @@ export function TerminalView({ terminalId, cwd }: Props) {
     const observer = new ResizeObserver(onResize);
     observer.observe(container);
 
+    let ended = false;
+    let connectedOnce = false;
+    // With reconnection enabled a failed attempt fires connect_error repeatedly;
+    // only print the first failure of an outage so the terminal is not flooded.
+    let reportedConnectError = false;
+    socket.on("connect", () => {
+      if (killedRef.current) return;
+      if (connectedOnce) {
+        try { term.write("\r\n\x1b[90m[reconnected]\x1b[0m\r\n"); } catch { /* disposed */ }
+      }
+      connectedOnce = true;
+      ended = false;
+      reportedConnectError = false;
+      // Push the current size again: the pty-server still holds the shell, and
+      // a resize that happened while disconnected never reached it.
+      onResize();
+    });
+
     const onEnded = (label: string) => () => {
       if (killedRef.current) return;
+      ended = true;
       try { term.write(`\r\n\x1b[90m[${label}]\x1b[0m\r\n`); } catch { /* disposed */ }
     };
     socket.on("logout", onEnded("session ended"));
-    socket.on("disconnect", onEnded("disconnected"));
-    // With reconnection:false, a failed WS upgrade (auth error, pty-server
-    // unreachable) fires connect_error but NOT disconnect — without this
-    // handler the user would see a blank terminal with no explanation.
-    socket.on("connect_error", (err: unknown) => {
-      if (killedRef.current) return;
+    const onDisconnect = (reason: string) => {
+      if (killedRef.current || ended) return;
+      const label = reason === "io server disconnect"
+        ? "disconnected"
+        : "connection lost — reconnecting…";
+      try { term.write(`\r\n\x1b[90m[${label}]\x1b[0m\r\n`); } catch { /* disposed */ }
+    };
+    socket.on("disconnect", onDisconnect);
+    const onConnectError = (err: unknown) => {
+      if (killedRef.current || reportedConnectError) return;
+      reportedConnectError = true;
       const msg = err instanceof Error ? err.message : String(err);
       try { term.write(`\r\n\x1b[31m[connection failed: ${msg}]\x1b[0m\r\n`); } catch { /* disposed */ }
-    });
+    };
+    socket.on("connect_error", onConnectError);
 
     return () => {
       disposeData.dispose();
       socket.off("data", onData);
+      socket.off("connect");
       socket.off("logout");
-      socket.off("disconnect");
-      socket.off("connect_error");
+      socket.off("disconnect", onDisconnect);
+      socket.off("connect_error", onConnectError);
       socket.close();
       observer.disconnect();
       try { term.dispose(); } catch { /* ignore */ }

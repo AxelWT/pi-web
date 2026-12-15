@@ -114,10 +114,13 @@ const io = new IoServer(server, {
   // re-trigger proxy.ts middleware, which we don't want. WebSockets are
   // also dramatically better for terminal latency.
   transports: ["websocket"],
-  // Per-connection ping keeps NAT/proxy idle timeouts from killing the
-  // socket behind frp / nginx. pty-server uses 3s/7s; match it.
-  pingInterval: 3000,
-  pingTimeout: 7000,
+  // socket.io defaults. Keeping pings frequent is enough to stop NAT/proxy
+  // idle timeouts from killing the socket, while a 45s tolerance (25s + 20s)
+  // survives frozen tabs, phone lock screens, laptop sleep and network blips.
+  // A dropped socket no longer kills the shell anyway: pty-server keeps the PTY
+  // alive for a grace window and the browser reattaches on reconnect.
+  pingInterval: 25000,
+  pingTimeout: 20000,
   // Do not serve the socket.io client bundle — the browser already has
   // socket.io-client from pi-web's own JS bundle.
   serveClient: false,

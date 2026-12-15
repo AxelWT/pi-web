@@ -90,8 +90,12 @@ const app = http.createServer((_req, res) => {
 
 const io = new Server(app, {
   path: "/socket.io",
-  pingInterval: 3000,
-  pingTimeout: 7000,
+  // socket.io defaults. The old 3s/7s pair dropped the socket after ~10s of
+  // silence, which a frozen phone tab, laptop sleep or a network blip exceeds
+  // easily — and a dropped socket used to kill the shell (and any ssh session
+  // inside it). 25s/20s gives a 45s tolerance, same as any stock socket.io app.
+  pingInterval: 25000,
+  pingTimeout: 20000,
 });
 
 // Reject any connection that does not present the per-tab auth token. The
@@ -117,48 +121,149 @@ io.use((socket, next) => {
   next();
 });
 
-io.on("connection", (socket) => {
-  let term = null;
-  try {
-    term = pty.spawn(SHELL, [], {
-      name: "xterm-color",
-      cols: 80,
-      rows: 24,
-      cwd: CWD,
-      env: { ...process.env, TERM: "xterm-256color" },
-    });
-  } catch (err) {
-    socket.emit("data", `\r\nFailed to start shell: ${err.message}\r\n`);
-    socket.disconnect(true);
+// How long a shell outlives a dropped browser socket, waiting for reattach.
+// Tab close still kills the whole subprocess via DELETE /api/terminal/[id].
+const SESSION_GRACE_MS = Number(process.env.PTY_SESSION_GRACE_MS ?? 5 * 60 * 1000);
+// Coalesce PTY bursts before emitting: a full-screen redraw or `cat` of a big
+// file otherwise becomes hundreds of socket.io messages per second and can
+// bury the event loop (which also delays heartbeat replies).
+const FLUSH_INTERVAL_MS = 8;
+const FLUSH_CHUNK_BYTES = 64 * 1024;
+// Output produced while no client is attached is replayed on reattach. Capped
+// so a chatty process cannot grow memory without bound.
+const MISSED_OUTPUT_LIMIT = 256 * 1024;
+
+/** The single PTY session this process serves (one pty-server per tab). */
+let terminalSession = null;
+
+function flushPending(session) {
+  if (session.flushTimer) {
+    clearTimeout(session.flushTimer);
+    session.flushTimer = null;
+  }
+  if (!session.pending) return;
+  const chunk = session.pending;
+  session.pending = "";
+  if (session.socket) {
+    session.socket.emit("data", chunk);
     return;
   }
+  session.missed += chunk;
+  if (session.missed.length > MISSED_OUTPUT_LIMIT) {
+    session.missed = session.missed.slice(session.missed.length - MISSED_OUTPUT_LIMIT);
+  }
+}
 
-  socket.emit("login");
+function queueOutput(session, chunk) {
+  session.pending += chunk;
+  if (session.pending.length >= FLUSH_CHUNK_BYTES) {
+    flushPending(session);
+    return;
+  }
+  if (!session.flushTimer) {
+    session.flushTimer = setTimeout(() => flushPending(session), FLUSH_INTERVAL_MS);
+  }
+}
 
-  term.onData((data) => {
-    socket.emit("data", data);
+function createTerminalSession(socket) {
+  const term = pty.spawn(SHELL, [], {
+    name: "xterm-color",
+    cols: 80,
+    rows: 24,
+    cwd: CWD,
+    env: { ...process.env, TERM: "xterm-256color" },
   });
+  const session = {
+    term,
+    socket,
+    exited: false,
+    graceTimer: null,
+    flushTimer: null,
+    pending: "",
+    missed: "",
+  };
+
+  term.onData((data) => queueOutput(session, data));
 
   term.onExit(({ exitCode }) => {
-    socket.emit("data", `\r\n[process exited with code ${exitCode}]\r\n`);
-    socket.emit("logout");
-    socket.disconnect(true);
+    session.exited = true;
+    if (session.graceTimer) {
+      clearTimeout(session.graceTimer);
+      session.graceTimer = null;
+    }
+    queueOutput(session, `\r\n[process exited with code ${exitCode}]\r\n`);
+    flushPending(session);
+    if (terminalSession === session) terminalSession = null;
+    if (session.socket) {
+      session.socket.emit("logout");
+      session.socket.disconnect(true);
+    }
   });
 
+  return session;
+}
+
+io.on("connection", (socket) => {
+  let session = terminalSession;
+  if (!session || session.exited) {
+    try {
+      session = createTerminalSession(socket);
+    } catch (err) {
+      socket.emit("data", `\r\nFailed to start shell: ${err.message}\r\n`);
+      socket.disconnect(true);
+      return;
+    }
+    terminalSession = session;
+    socket.emit("login");
+  } else {
+    // Reattach: the browser reconnected while the shell was kept alive in the
+    // grace window below. Replay output produced during the outage, then hand
+    // the socket over to the existing PTY so ssh/editor state survives.
+    if (session.graceTimer) {
+      clearTimeout(session.graceTimer);
+      session.graceTimer = null;
+    }
+    if (session.socket && session.socket !== socket) {
+      try { session.socket.disconnect(true); } catch { /* already gone */ }
+    }
+    session.socket = socket;
+    if (session.missed) {
+      socket.emit("data", session.missed);
+      session.missed = "";
+    }
+    if (session.pending) flushPending(session);
+  }
+
+  const current = session;
+
   socket.on("input", (input) => {
-    if (term) term.write(input);
+    if (!current.exited) current.term.write(input);
   });
 
   socket.on("resize", ({ cols, rows }) => {
-    if (term) {
-      try { term.resize(cols, rows); } catch { /* ignore resize before ready */ }
-    }
+    if (current.exited) return;
+    try { current.term.resize(cols, rows); } catch { /* ignore resize before ready */ }
   });
 
   socket.on("disconnect", () => {
-    if (term) {
-      try { term.kill(); } catch { /* already gone */ }
-    }
+    // Only the currently attached socket may detach the session; a fast
+    // reconnect can attach a new socket before the old disconnect is handled.
+    if (current.socket !== socket) return;
+    current.socket = null;
+    if (current.exited) return;
+    // Keep the shell (and anything running in it, e.g. ssh) alive for a grace
+    // period so a browser reconnect can resume it. A closed terminal tab still
+    // kills the whole pty-server subprocess via DELETE /api/terminal/[id].
+    current.graceTimer = setTimeout(() => {
+      current.graceTimer = null;
+      if (current.socket !== null) return; // reattached in the meantime
+      if (terminalSession === current) terminalSession = null;
+      if (current.flushTimer) {
+        clearTimeout(current.flushTimer);
+        current.flushTimer = null;
+      }
+      try { current.term.kill(); } catch { /* already gone */ }
+    }, SESSION_GRACE_MS);
   });
 });
 
@@ -188,6 +293,13 @@ app.listen(PORT, HOST, () => {
 
 // Graceful shutdown.
 function shutdown() {
+  if (terminalSession) {
+    const session = terminalSession;
+    terminalSession = null;
+    if (session.graceTimer) clearTimeout(session.graceTimer);
+    if (session.flushTimer) clearTimeout(session.flushTimer);
+    try { session.term.kill(); } catch { /* already gone */ }
+  }
   io.close();
   app.close();
   process.exit(0);
