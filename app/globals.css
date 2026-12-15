@@ -1136,3 +1136,24 @@ span.linenumber {
     font-size: 16px !important;
   }
 }
+
+/* File explorer header.
+   The title is a flex item next to a row of icon buttons. When the sidebar is
+   narrowed, CJK text used to wrap one character per line (vertical column).
+   Keep it on one line and ellipsize as a baseline, and once the header is too
+   narrow for a readable label drop the text entirely — the chevron and the
+   button title attribute still identify the section. */
+.explorer-header {
+  container: explorer-header / inline-size;
+}
+.explorer-title-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container explorer-header (max-width: 250px) {
+  .explorer-title-label {
+    display: none;
+  }
+}

@@ -1578,15 +1578,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
             overflow: "hidden",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
+          <div className="explorer-header" style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
             <button
               onClick={() => setExplorerOpen((v) => !v)}
+              title={t("files.explorer")}
+              aria-expanded={explorerOpen}
               style={{
                 display: "flex",
                 alignItems: "center",
-                gap: 6,
+                gap: 5,
                 flex: 1,
-                padding: "6px 10px",
+                minWidth: 0,
+                padding: "6px 8px",
                 background: "none",
                 border: "none",
                 color: "var(--text-muted)",
@@ -1605,7 +1608,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
               >
                 <polyline points="3 2 7 5 3 8" />
               </svg>
-              {t("files.explorer")}
+              <span className="explorer-title-label">{t("files.explorer")}</span>
             </button>
             {explorerOpen && changesCount > 0 && (
               <ToolbarIconButton
