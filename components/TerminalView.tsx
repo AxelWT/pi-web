@@ -89,6 +89,31 @@ function themeFor(theme: EffectiveTheme) {
   return theme === "dark" ? DARK_THEME : LIGHT_THEME;
 }
 
+const TERMINAL_FONT_SIZE = 13;
+/**
+ * xterm 1.0 leaves no headroom for descenders/CJK glyph ink when the measured
+ * font metrics round down; a couple of extra percent keeps the bottom of every
+ * glyph inside its cell without a visible gap between rows.
+ */
+const TERMINAL_LINE_HEIGHT = 1.1;
+const FALLBACK_MONO_FONT = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+
+/**
+ * xterm measures the cell box with `ctx.font = "13px <fontFamily>"` on a
+ * canvas, and a canvas `font` string cannot resolve CSS variables: passing
+ * `var(--font-mono)` makes the assignment fail silently, so xterm measures
+ * "10px sans-serif" instead of the real 13px mono font. The wrong metrics make
+ * cells too wide and slightly too short, clipping the bottom of glyphs.
+ * Resolve the variable to the concrete font list before handing it to xterm.
+ */
+function resolveMonoFontFamily(): string {
+  if (typeof window === "undefined") return FALLBACK_MONO_FONT;
+  const resolved = getComputedStyle(document.documentElement)
+    .getPropertyValue("--font-mono")
+    .trim();
+  return resolved ? `${resolved}, ${FALLBACK_MONO_FONT}` : FALLBACK_MONO_FONT;
+}
+
 /**
  * Embeds an xterm.js terminal connected to a pi-web pty-server subprocess.
  * The subprocess is spawned on demand via POST /api/terminal/[id] and killed
@@ -201,8 +226,9 @@ export function TerminalView({ terminalId, cwd }: Props) {
 
     const term = new Terminal({
       theme: themeFor(theme),
-      fontFamily: "var(--font-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-      fontSize: 13,
+      fontFamily: resolveMonoFontFamily(),
+      fontSize: TERMINAL_FONT_SIZE,
+      lineHeight: TERMINAL_LINE_HEIGHT,
       cursorBlink: true,
       allowProposedApi: true,
     });
