@@ -82,6 +82,10 @@ async function getPiCliPath(): Promise<string | null> {
  * Patch the exported HTML to fix recursive functions that overflow
  * the call stack on deep linear session trees (e.g., 5000+ entries).
  *
+ * Only applies to pi < 1.10: the newer export template renders the tree
+ * iteratively (buildTree / flattenTree / findNewestLeaf), so the patch
+ * step is skipped entirely when the recursive helpers are absent.
+ *
  * ## Root Cause
  * pi-coding-agent's template.js uses recursive helpers to render and
  * navigate the session tree in the exported HTML:
@@ -136,6 +140,18 @@ function patchExportHtml(html: string): string {
     }
     return source.replace(normalizedSearch, normalizedReplacement);
   };
+
+  // pi >= 1.10 renders the exported session tree iteratively (buildTree /
+  // flattenTree / findNewestLeaf), so none of the recursive helpers below exist.
+  // Detect that and pass the HTML through untouched; a partial template (some
+  // helpers present) still takes the strict path so template drift surfaces.
+  if (
+    !html.includes("function sortChildren(node)") &&
+    !html.includes("function mapNodes(node)") &&
+    !html.includes("function markActive(node)")
+  ) {
+    return html;
+  }
 
   html = replaceRequired(
     html,

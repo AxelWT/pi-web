@@ -10,7 +10,7 @@ import { resolveVisibleModels, selectInitialModelScope } from "./model-scope";
 import { cacheSessionPath, invalidateSessionListCache } from "./session-reader";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { persistExplicitStartupPreferences } from "./startup-preferences";
-import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI as PiExtensionApi, InlineExtension, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, ExtensionUiContextLike, ToolInfo } from "./pi-types";
 import type { ExtensionUiRequest, ExtensionUiResponse, ExtensionWidgetItem } from "./types";
 import { createHeadlessCustomUiTui, DEFAULT_CUSTOM_UI_COLUMNS } from "./custom-ui-terminal";
@@ -63,6 +63,31 @@ type ExtensionCommandContextActionsLike = {
 type ExtensionBindingOptions = {
   forceEmptySystemPrompt?: boolean;
 };
+
+/**
+ * Shared switch between the wrapper and the inline extension installed on
+ * tool-less sessions. Since pi 1.10 the system prompt lives in the session
+ * transcript and `agent.state.systemPrompt` is read-only, so an empty prompt is
+ * projected onto each request by a `before_agent_start` handler instead.
+ */
+type EmptySystemPromptState = { enabled: boolean };
+
+/**
+ * Hidden inline extension that projects an empty system prompt onto each
+ * request while `state.enabled` is true. Registered on every session so
+ * `set_tools` can toggle the empty prompt at runtime; pi's loader keeps inline
+ * extension factories across `reload()`, so the handler survives resource
+ * discovery as well.
+ */
+function createEmptySystemPromptExtension(state: EmptySystemPromptState): InlineExtension {
+  return {
+    name: "pi-web-empty-system-prompt",
+    hidden: true,
+    factory: (pi: PiExtensionApi) => {
+      pi.on("before_agent_start", () => (state.enabled ? { systemPrompt: "" } : undefined));
+    },
+  };
+}
 
 const RUNNING_STATE_EVENT_TYPES = new Set([
   "agent_start",
@@ -165,13 +190,19 @@ export class AgentSessionWrapper {
   private extensionBindingPromise: Promise<void> | null = null;
   private extensionBindingError: unknown = null;
   private forceEmptySystemPrompt = false;
+  private emptySystemPromptState: EmptySystemPromptState;
   private unsubscribe: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private onDestroyCallback: (() => void) | null = null;
   private shutdownPromise: Promise<void> | null = null;
   private _alive = true;
 
-  constructor(public readonly inner: AgentSessionLike) {}
+  constructor(
+    public readonly inner: AgentSessionLike,
+    emptySystemPromptState: EmptySystemPromptState = { enabled: false },
+  ) {
+    this.emptySystemPromptState = emptySystemPromptState;
+  }
 
   get sessionId(): string {
     return this.inner.sessionId;
@@ -299,10 +330,14 @@ export class AgentSessionWrapper {
     }
   }
 
+  /**
+   * Mirror the wrapper flag into the inline extension's state. pi 1.10+ keeps
+   * the system prompt in the transcript and rejects direct assignment to
+   * `agent.state.systemPrompt`, so the extension's `before_agent_start` handler
+   * is what actually empties the prompt for the next request.
+   */
   private applyForcedEmptySystemPrompt(): void {
-    if (this.forceEmptySystemPrompt && this.inner.agent.state) {
-      this.inner.agent.state.systemPrompt = "";
-    }
+    this.emptySystemPromptState.enabled = this.forceEmptySystemPrompt;
   }
 
   private emit(event: AgentEvent): void {
@@ -1230,9 +1265,13 @@ export async function startRpcSession(
     // Gate untrusted project extensions so opening a repository does not run
     // its .pi/extensions code automatically (see lib/project-trust.ts, #236).
     const trustReloadOptions = projectTrustReloadOptions(sessionCwd, agentDir);
+    const emptySystemPromptState: EmptySystemPromptState = { enabled: toolNames?.length === 0 };
     const services = await createAgentSessionServices({
       cwd: sessionCwd,
       agentDir,
+      resourceLoaderOptions: {
+        extensionFactories: [createEmptySystemPromptExtension(emptySystemPromptState)],
+      },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
     const scope = await resolveVisibleModels(
@@ -1283,7 +1322,7 @@ export async function startRpcSession(
       inner.setActiveToolsByName(withExtensionTools(inner, toolNames));
     }
 
-    const wrapper = new AgentSessionWrapper(inner);
+    const wrapper = new AgentSessionWrapper(inner, emptySystemPromptState);
     // When all tools are disabled, clear the system prompt entirely.
     // pi's buildSystemPrompt always produces a non-empty prompt even with no tools;
     // keep this forced after extension resource discovery and reloads as well.
