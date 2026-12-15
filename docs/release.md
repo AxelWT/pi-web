@@ -9,8 +9,10 @@ This repo publishes two artifacts for each release, both produced by GitHub Acti
 
 ## Prerequisites (one-time)
 
-- `NPM_TOKEN` is set as a repository secret in `AxelWT/pi-web` (Settings → Secrets and variables → Actions). The token needs publish permission for `@axello/pi-web`.
-- The workflow file `.github/workflows/release.yml` exists on `main`.
+- **Trusted publishing** (recommended, no expiring token): on https://www.npmjs.com → `@axello/pi-web` → Settings → Trusted publishing → add a GitHub Actions publisher with repository `AxelWT/pi-web`, workflow `release.yml` and no environment. The workflow authenticates via GitHub OIDC (`id-token: write`) and uses the npm CLI bundled/updated in the job.
+- The workflow file `.github/workflows/release.yml` exists on `main` (npm matches the publisher to the workflow file on the default branch).
+- If the trusted publisher is not configured, the workflow's `npm publish` fails with `E404 Not Found` (or `ENEEDAUTH` if no credentials exist at all) — fix the publisher configuration, not the code.
+- Legacy fallback: `NPM_TOKEN` as a repository secret (Settings → Secrets and variables → Actions) with publish permission for `@axello/pi-web`. npm granular tokens expire after at most 90 days, and an expired token surfaces as `E404` on publish — which is why trusted publishing is preferred.
 
 ## 1. Preflight
 
@@ -45,7 +47,9 @@ npm version patch -m "Release v%s"          # or: minor, major, or a specific ve
 git push origin main --tags
 ```
 
-That is the entire local side. Pushing the `v*` tag triggers `.github/workflows/release.yml`, which runs `npm ci`, `npm run build`, `npm publish --access public`, and `gh release create` with auto-generated notes.
+That is the entire local side. Pushing the `v*` tag triggers `.github/workflows/release.yml`, which runs `npm ci`, `npm run build`, `npm publish --access public` (over OIDC trusted publishing) and `gh release create` with auto-generated notes.
+
+Note: a tag re-run uses the workflow file **at the tagged commit**. If the release workflow itself changed since the tag was pushed, move the tag to the new commit (only while that version is still unpublished).
 
 ## 3. Watch the Workflow
 
