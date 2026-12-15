@@ -41,7 +41,7 @@ jobs:
           NEXT_PUBLIC_PI_WEB_FILE_EDITING: "1"
 
       - name: Publish to npm
-        run: npm publish --access public
+        run: npm publish --access public --loglevel verbose
 
       - name: Create GitHub Release
         env:
